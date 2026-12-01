@@ -1554,6 +1554,7 @@
       const UNCATEGORIZED_LABEL = '미분류';
       const TODAY_PREFS_STORAGE = 'marginalia_today_prefs_v1';
       const TODAY_LIST_STORAGE = 'marginalia_today_relay_lists_v1';
+      const RELAY_SOURCES_STORAGE = 'marginalia_relay_sources_v1';
       const TODAY_OUT_TYPES = ['yes24-best', 'yes24-new', 'naru-popular', 'naru-rising'];
 
       const SPINE_COLORS = [
@@ -2784,9 +2785,25 @@
         if (relayStatus) return;
         relayStatus = { state: 'loading', sources: {} };
         const result = await relayRequest('/status');
-        relayStatus = result.ok
-          ? { state: 'ok', sources: (result.body && result.body.sources) || {} }
-          : { state: 'error', sources: {}, message: result.message };
+        if (result.ok) {
+          const sources = (result.body && result.body.sources) || {};
+          relayStatus = { state: 'ok', sources };
+          try {
+            localStorage.setItem(RELAY_SOURCES_STORAGE, JSON.stringify(sources));
+          } catch (_) {}
+        } else {
+          // 연결이 안 될 때는 마지막으로 확인한 목록 종류를 그대로 써서, 받아 둔 목록이라도 보여 준다.
+          let remembered = null;
+          if (result.status === undefined) {
+            try {
+              remembered = JSON.parse(localStorage.getItem(RELAY_SOURCES_STORAGE) || 'null');
+            } catch (_) {}
+          }
+          relayStatus =
+            remembered && typeof remembered === 'object'
+              ? { state: 'ok', sources: remembered, offline: true }
+              : { state: 'error', sources: {}, message: result.message };
+        }
         renderTodayOutCard();
       }
 
@@ -2849,7 +2866,18 @@
         const list = result.ok ? normalizeRelayItems(result.body.items) : [];
         const failure = result.ok ? '' : result.message;
 
-        if (list.length === 0) {
+        let fallback = null;
+        if (list.length === 0 && !result.ok && result.status === undefined) {
+          try {
+            const saved = JSON.parse(localStorage.getItem(TODAY_LIST_STORAGE) || 'null');
+            if (saved && saved.lists && Array.isArray(saved.lists[type]) && saved.lists[type].length) fallback = saved.lists[type];
+          } catch (_) {}
+        }
+
+        if (fallback) {
+          // 연결이 안 되면 마지막으로 받아 둔 목록에서 고른다 (다음에 연결되면 새로 받는다).
+          todayOutCache[cacheKey] = { status: 'ok', items: fallback, stale: true };
+        } else if (list.length === 0) {
           todayOutCache[cacheKey] = { status: 'error', items: [], message: failure || '받은 목록이 비어 있습니다. 잠시 뒤 다시 시도해 주세요.' };
         } else {
           todayOutCache[cacheKey] = { status: 'ok', items: list };
@@ -2904,6 +2932,24 @@
           btn.dataset[k] = dataset[k];
         });
         return btn;
+      }
+
+      function isOffline() {
+        return typeof navigator !== 'undefined' && navigator.onLine === false;
+      }
+
+      function refreshOfflineBadge() {
+        const badge = document.getElementById('offlineBadge');
+        if (badge) badge.classList.toggle('hidden', !isOffline());
+      }
+
+      // 같은 폴더의 sw.js가 앱 화면과 라이브러리를 저장해 두어, 오프라인에서도 앱이 열리게 한다.
+      // sw.js가 저장소에 없거나 이 브라우저가 지원하지 않으면 조용히 넘어간다 (지금까지처럼 온라인 전용).
+      function registerOfflineSupport() {
+        if (!('serviceWorker' in navigator) || !/^https:$/.test(location.protocol)) return;
+        navigator.serviceWorker.register('sw.js', { scope: './' }).catch((err) => {
+          console.warn('Offline support unavailable:', err);
+        });
       }
 
       function renderTodayOwnCard() {
@@ -3082,6 +3128,7 @@
         card.appendChild(head);
 
         if (item.summary) card.appendChild(makeEl('p', 'line-clamp-4 text-xs text-secondary leading-relaxed whitespace-pre-line', item.summary));
+        if (entry.stale) card.appendChild(makeEl('p', 'text-[11px] text-muted', '오프라인이라 마지막으로 받아 둔 목록에서 골랐습니다.'));
 
         const actions = makeEl('div', 'flex flex-wrap items-center gap-2 mt-auto pt-1');
         actions.appendChild(makeActionButton('책장에 추가', 'today-out-add', true));
@@ -3746,19 +3793,26 @@
       // =========================================================================
       function loadExternalScriptOnce(url) {
         return new Promise((resolve, reject) => {
-          const existing = document.querySelector(`script[src="${url}"]`);
-          if (existing && existing.dataset.loaded === 'true') {
+          const found = document.querySelector(`script[src="${url}"]`);
+          if (found && found.dataset.loaded === 'true') {
             resolve();
             return;
           }
+          // 아직 불러오는 중인 태그에는 결과를 기다리는 쪽만 붙인다.
+          const existing = found && found.dataset.loading === 'true' ? found : null;
           const script = existing || document.createElement('script');
+          script.dataset.loading = 'true';
           script.src = url;
           script.async = true;
           script.onload = () => {
             script.dataset.loaded = 'true';
             resolve();
           };
-          script.onerror = () => reject(new Error(`Script load failed: ${url}`));
+          script.onerror = () => {
+            // 실패한 태그를 지워야, 연결된 뒤 다시 시도할 때 새로 불러온다.
+            script.remove();
+            reject(new Error(`Script load failed: ${url}`));
+          };
           if (!existing) document.head.appendChild(script);
         });
       }
@@ -3914,6 +3968,7 @@
           relayStatus = null;
           try {
             localStorage.removeItem(TODAY_LIST_STORAGE);
+            localStorage.removeItem(RELAY_SOURCES_STORAGE);
           } catch (_) {}
           renderTodayOutCard();
         }
@@ -4532,6 +4587,10 @@
 
       // 조회 칸 하나로 ISBN과 제목을 모두 받는다. 숫자(와 X, 하이픈)만 있으면 ISBN, 글자가 섞이면 제목 검색.
       function runBookLookupFromInput(rawValue) {
+        if (isOffline()) {
+          setIsbnStatus('오프라인이라 도서 조회를 할 수 없습니다. 제목과 저자를 직접 입력해 저장해 두고, 연결되면 [책 정보 수정]에서 다시 조회하세요.', 'error');
+          return;
+        }
         const raw = String(rawValue || '').trim();
         const compact = raw.replace(/[\s-]/g, '');
         if (!compact) {
@@ -5633,7 +5692,9 @@
           showToast('선택한 페이지 영역의 텍스트가 추출되었습니다.', 'sage');
         } catch (err) {
           console.error('OCR extraction failed:', err);
-          statusText.textContent = '텍스트 추출 중 오류가 발생했습니다. 네트워크 연결을 확인해 주세요.';
+          statusText.textContent = isOffline()
+            ? '오프라인에서는 문장 인식을 처음 준비할 수 없습니다. 연결된 상태에서 한 번 써 두면, 그다음부터는 오프라인에서도 될 수 있습니다.'
+            : '텍스트 추출 중 오류가 발생했습니다. 네트워크 연결을 확인해 주세요.';
           showToast('OCR 텍스트 인식에 실패했습니다.', 'danger');
         } finally {
           runBtn.disabled = false;
@@ -6694,6 +6755,21 @@
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible' && getSyncConfig().token) scheduleSync(300);
         });
+
+        refreshOfflineBadge();
+        window.addEventListener('offline', refreshOfflineBadge);
+        window.addEventListener('online', () => {
+          refreshOfflineBadge();
+          // 연결되면 미뤄 둔 일을 다시 한다: 동기화, 오늘의 책 목록.
+          if (getSyncConfig().token) scheduleSync(500);
+          if (relayStatus && (relayStatus.state === 'error' || relayStatus.offline)) relayStatus = null;
+          Object.keys(todayOutCache).forEach((k) => {
+            const entry = todayOutCache[k];
+            if (entry && (entry.status === 'error' || entry.stale)) delete todayOutCache[k];
+          });
+          renderTodayOutCard();
+        });
+        registerOfflineSupport();
       }
 
       if (document.readyState === 'loading') {
@@ -6703,5 +6779,14 @@
       }
     })();
   </script>
+  <!-- 오프라인 표시 -->
+  <div
+    id="offlineBadge"
+    role="status"
+    class="hidden fixed left-1/2 -translate-x-1/2 z-[60] max-w-[calc(100vw-24px)] px-3.5 py-2 rounded-full text-[11px] sm:text-xs font-medium shadow-lg text-center"
+    style="bottom: calc(14px + env(safe-area-inset-bottom)); background-color: #3f3a33; color: #f6f1e7;"
+  >
+    오프라인 — 읽기·발췌·저장은 그대로 됩니다. 도서 조회와 동기화는 연결되면 다시 합니다.
+  </div>
 </body>
 </html>
